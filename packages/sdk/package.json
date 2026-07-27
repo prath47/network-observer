@@ -1,0 +1,23 @@
+{
+  "name": "@prath/observability-sdk",
+  "version": "0.1.0",
+  "description": "Tiny client for the network-observer observability service: batches metrics and logs client-side and flushes them off the host app's hot path.",
+  "main": "dist/index.js",
+  "module": "dist/index.mjs",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "prepublishOnly": "npm run build",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": ["observability", "metrics", "logging", "monitoring", "sdk"],
+  "license": "MIT",
+  "devDependencies": {
+    "tsup": "^8.2.4",
+    "typescript": "^5.5.4"
+  }
+}
