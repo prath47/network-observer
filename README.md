@@ -5,31 +5,22 @@ import a small SDK to send metrics and logs to. It stores that data efficiently 
 series, serves a live-updating dashboard over WebSockets, and evaluates an alerting
 rules engine (e.g. *"notify if error rate > 5% over 5 minutes"*).
 
-Built as a systems-design portfolio project: the interesting part isn't ingesting data,
-it's ingesting a **lot** of it cheaply while still answering "last 5 minutes at full
-resolution" and "last 90 days at hourly resolution" from the same system. Everything
-below is built around that tension.
+The core constraint the whole system is built around: ingest a lot of data cheaply while
+still answering "last 5 minutes at full resolution" and "last 90 days at hourly
+resolution" from the same store.
 
 ## Contents
 
-- [Why this project exists](#why-this-project-exists)
 - [Architecture](#architecture)
-- [The core design tension: storage & rollups](#the-core-design-tension-storage--rollups)
+- [Storage & rollups](#storage--rollups)
 - [Packages](#packages)
 - [Tech stack](#tech-stack)
 - [Running it locally](#running-it-locally)
 - [Trying it out](#trying-it-out)
 - [Testing](#testing)
-- [Design decisions worth asking about](#design-decisions-worth-asking-about)
-- [Known gaps / what's next](#known-gaps--whats-next)
+- [Implementation notes](#implementation-notes)
+- [Limitations](#limitations)
 - [Publishing the SDK](#publishing-the-sdk)
-
-## Why this project exists
-
-For a real company you'd reach for Prometheus + Grafana, or Datadog, rather than build
-this from scratch. This project exists to demonstrate the underlying systems-design
-thinking those tools solve for you — tiered retention, write-heavy ingestion under load,
-alert state machines that don't spam — in code that can actually be read end to end.
 
 ## Architecture
 
@@ -71,7 +62,7 @@ TimescaleDB's continuous aggregates roll raw data up into 1-minute and 1-hour ti
 the background, and an alerting engine polls active rules every 10 seconds, walking a
 state machine that only fires a notification on an actual state transition.
 
-## The core design tension: storage & rollups
+## Storage & rollups
 
 Keeping every raw point forever doesn't scale; throwing away detail too aggressively
 makes the dashboard useless for debugging. The answer is a tiered retention strategy —
@@ -181,43 +172,35 @@ process.on("SIGTERM", () => client.flush());
 - SDK resilience: point the SDK at a dead endpoint, confirm the host process's memory
   stays bounded, and confirm it recovers once the endpoint returns.
 
-## Design decisions worth asking about
+## Implementation notes
 
-A few questions this project is specifically built to answer well — see each linked
-file for the actual implementation:
+- **Ingestion never writes directly to Postgres.** [`ingestion/routes.ts`](packages/server/src/ingestion/routes.ts)
+  validates the API key and payload, then enqueues onto BullMQ/Redis.
+  [`workers/writer.worker.ts`](packages/server/src/workers/writer.worker.ts) consumes
+  that queue and batch-inserts at whatever rate the database can sustain, so a traffic
+  burst gets smoothed out instead of hitting Postgres as a spike.
+- **Tier selection** lives in [`query/tierRouter.ts`](packages/server/src/query/tierRouter.ts) —
+  the requested range is compared against each tier's retention window, and the query
+  reads the coarsest tier that still fully covers the range.
+- **The alert state machine** (`OK → PENDING → FIRING → RESOLVED`, in
+  [`alerting/engine.ts`](packages/server/src/alerting/engine.ts)) only notifies on a
+  state transition, not on every 10-second evaluation tick. `PENDING` exists so a single
+  noisy spike doesn't fire and immediately resolve.
+- **WebSocket delivery** ([`ws/server.ts`](packages/server/src/ws/server.ts),
+  [`ws/throttle.ts`](packages/server/src/ws/throttle.ts)) is scoped per metric — clients
+  only get updates for metrics they've subscribed to — and throttled to at most once per
+  second per metric. Cross-instance delivery goes through a Redis pub/sub relay, so a
+  metric ingested on one server instance still reaches a client connected to another.
+- **The SDK's send queue is bounded** ([`sdk/src/batcher.ts`](packages/sdk/src/batcher.ts)):
+  if the ingestion endpoint is down, it drops the oldest queued events with backoff
+  retries rather than growing unbounded or blocking the host app.
 
-- **Why a queue instead of writing directly with a connection pool?** A pool bounds
-  concurrency, not throughput — a real spike still hits the database as a spike. See
-  [`ingestion/routes.ts`](packages/server/src/ingestion/routes.ts) and
-  [`workers/writer.worker.ts`](packages/server/src/workers/writer.worker.ts).
-- **How does the query layer pick a storage tier?** See
-  [`query/tierRouter.ts`](packages/server/src/query/tierRouter.ts) — range compared
-  against each tier's retention window.
-- **Why does the alert engine have a `PENDING` state?** So a single noisy spike doesn't
-  fire and immediately resolve, and a sustained breach doesn't spam a notification every
-  evaluation tick. Notifications only fire on state transitions. See
-  [`alerting/engine.ts`](packages/server/src/alerting/engine.ts).
-- **How do dashboard clients avoid getting flooded?** Updates are throttled to at most
-  once per second per metric, and clients only receive updates for metrics they've
-  explicitly subscribed to. See [`ws/server.ts`](packages/server/src/ws/server.ts) and
-  [`ws/throttle.ts`](packages/server/src/ws/throttle.ts).
-- **What happens if the ingesting app's observability backend goes down?** The SDK's
-  queue is bounded and fire-and-forget with backoff — it drops the oldest events rather
-  than growing unbounded or blocking the host app. See
-  [`sdk/src/batcher.ts`](packages/sdk/src/batcher.ts).
-- **How would the WebSocket layer scale across multiple server instances?** A Redis
-  pub/sub relay — a metric ingested on one instance still reaches a dashboard client
-  connected to another. See [`ws/server.ts`](packages/server/src/ws/server.ts).
-
-## Known gaps / what's next
+## Limitations
 
 - No multi-tenancy — one flat namespace of services and metrics.
 - Alerting is static-threshold, not anomaly/baseline-based.
 - No cold storage tier (e.g. exporting year-old rollups to S3) once data ages out of
   TimescaleDB entirely.
-- A real company would very likely use existing, mature tooling (Prometheus/Grafana,
-  Datadog) rather than this from scratch — this project exists to demonstrate the
-  underlying design thinking, not to replace them.
 
 ## Publishing the SDK
 
